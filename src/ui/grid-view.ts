@@ -1,13 +1,10 @@
-import { CELL_PX, GRID_COLS, GRID_ROWS, type EdgeIndex, type Tile, type WorkState } from '../domain/types';
+import { CELL_PX, GRID_COLS, GRID_ROWS, type EdgeIndex, type Seam, type Tile, type WorkState } from '../domain/types';
 import { EDGE_NAMES, worldEdgeNormal } from '../domain/geometry';
 import { buildGroups } from '../domain/groups';
+import { SVG_H, SVG_W, tx, ty } from './layout';
+import { windowContains, type CellWindow } from './viewport';
 
-export const RULER = 30;
-export const SVG_W = RULER + GRID_COLS * CELL_PX + 12;
-export const SVG_H = RULER + GRID_ROWS * CELL_PX + 12;
-
-export const tx = (x: number) => RULER + x * CELL_PX;
-export const ty = (y: number) => RULER + y * CELL_PX;
+export { RULER, SVG_W, SVG_H, tx, ty } from './layout';
 
 export const GROUP_COLORS = [
   '#2563eb', '#0d9488', '#d97706', '#dc2626',
@@ -18,9 +15,11 @@ export const GROUP_COLORS = [
 /** 为每个砖 id 分配所在组的颜色序号 */
 export function groupColorMap(state: WorkState): Map<string, number> {
   const { groups } = buildGroups(state);
+  const order = new Map<string, number>();
+  state.tiles.forEach((t, i) => order.set(t.id, i));
   const roots = [...groups.keys()].sort((a, b) => {
-    const amin = Math.min(...groups.get(a)!.map((id) => state.tiles.findIndex((t) => t.id === id)));
-    const bmin = Math.min(...groups.get(b)!.map((id) => state.tiles.findIndex((t) => t.id === id)));
+    const amin = Math.min(...groups.get(a)!.map((id) => order.get(id) ?? 0));
+    const bmin = Math.min(...groups.get(b)!.map((id) => order.get(id) ?? 0));
     return amin - bmin;
   });
   const map = new Map<string, number>();
@@ -47,7 +46,13 @@ export interface GridRenderOptions {
   colorMap?: Map<string, number>;
 }
 
-function effective(t: Tile, preview?: Map<string, PoseOverride> | null): Required<PoseOverride> {
+interface Pose {
+  x: number;
+  y: number;
+  o: 0 | 1 | 2 | 3;
+}
+
+function effective(t: Tile, preview?: Map<string, PoseOverride> | null): Pose {
   const p = preview?.get(t.id);
   return { x: p?.x ?? t.x, y: p?.y ?? t.y, o: p?.o ?? t.o };
 }
@@ -100,8 +105,7 @@ const EDGE_RECTS: Record<EdgeIndex, { x: number; y: number; w: number; h: number
   3: { x: 3, y: 13, w: 10, h: 30 },
 };
 
-function renderTile(t: Tile, opts: GridRenderOptions): string {
-  const p = effective(t, opts.preview);
+function renderTile(t: Tile, opts: GridRenderOptions, p: Pose): string {
   const colorIdx = opts.colorMap?.get(t.id) ?? 0;
   const groupColor = GROUP_COLORS[colorIdx];
   const hue = hashHue(t.number);
@@ -157,20 +161,45 @@ function renderTile(t: Tile, opts: GridRenderOptions): string {
   </g>`;
 }
 
+/** 单块砖的外观签名：任何影响绘制结果的输入变化都会改变它 */
+function tileSignature(t: Tile, opts: GridRenderOptions, p: Pose): string {
+  const colorIdx = opts.colorMap?.get(t.id) ?? 0;
+  const picked = opts.pendingEdge?.tileId === t.id ? opts.pendingEdge.edge : -1;
+  const invalid = opts.previewInvalid && opts.preview?.has(t.id) ? 1 : 0;
+  return [
+    t.id, t.number, t.locked ? 1 : 0, p.x, p.y, p.o,
+    opts.selectedTileId === t.id ? 1 : 0, picked, invalid, colorIdx,
+  ].join('\u0001');
+}
+
+function renderSeam(s: Seam, g: NonNullable<ReturnType<typeof seamGeometry>>, active: boolean): string {
+  return `
+      <g class="seam-marker ${active ? 'active' : ''}" data-seam-id="${s.id}">
+        <line x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}" class="seam-line"/>
+        <circle cx="${g.mx}" cy="${g.my}" r="12" class="seam-hit"/>
+        <circle cx="${g.mx}" cy="${g.my}" r="8.5" class="seam-dot"/>
+        <text x="${g.mx}" y="${g.my + 3.4}" text-anchor="middle" class="seam-no">${s.no}</text>
+        <title>接缝 J${s.no}：点击选中，可在右侧拆除</title>
+      </g>`;
+}
+
 function escapeXml(s: string): string {
   return s.replace(/[<>&"']/g, (c) =>
     ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[c] as string);
 }
 
-export function renderGridSvg(opts: GridRenderOptions): string {
-  const { state } = opts;
-  const gridLines: string[] = [];
+const GRID_LINES_MARKUP = (() => {
+  const lines: string[] = [];
   for (let x = 0; x <= GRID_COLS; x++) {
-    gridLines.push(`<line x1="${tx(x)}" y1="${ty(0)}" x2="${tx(x)}" y2="${ty(GRID_ROWS)}" class="grid-line"/>`);
+    lines.push(`<line x1="${tx(x)}" y1="${ty(0)}" x2="${tx(x)}" y2="${ty(GRID_ROWS)}" class="grid-line"/>`);
   }
   for (let y = 0; y <= GRID_ROWS; y++) {
-    gridLines.push(`<line x1="${tx(0)}" y1="${ty(y)}" x2="${tx(GRID_COLS)}" y2="${ty(y)}" class="grid-line"/>`);
+    lines.push(`<line x1="${tx(0)}" y1="${ty(y)}" x2="${tx(GRID_COLS)}" y2="${ty(y)}" class="grid-line"/>`);
   }
+  return lines.join('');
+})();
+
+const RULER_LABELS_MARKUP = (() => {
   const labels: string[] = [];
   for (let x = 0; x < GRID_COLS; x++) {
     labels.push(`<text class="ruler-label" x="${tx(x) + CELL_PX / 2}" y="19" text-anchor="middle">${x}</text>`);
@@ -178,8 +207,10 @@ export function renderGridSvg(opts: GridRenderOptions): string {
   for (let y = 0; y < GRID_ROWS; y++) {
     labels.push(`<text class="ruler-label" x="16" y="${ty(y) + CELL_PX / 2 + 3}" text-anchor="middle">${y}</text>`);
   }
+  return labels.join('');
+})();
 
-  // 格位淡色棋盘底
+const CELLS_MARKUP = (() => {
   const cells: string[] = [];
   for (let y = 0; y < GRID_ROWS; y++) {
     for (let x = 0; x < GRID_COLS; x++) {
@@ -188,40 +219,167 @@ export function renderGridSvg(opts: GridRenderOptions): string {
       }
     }
   }
+  return cells.join('');
+})();
 
+const EMPTY_HINT_MARKUP = `<text x="${SVG_W / 2}" y="${SVG_H / 2}" text-anchor="middle" class="empty-hint">方格图为空 —— 先在右侧登记砖号，或载入演示场景</text>`;
+
+/**
+ * 完整渲染（不做视口裁剪）。保留给单测、离线测量与“优化前”对比使用；
+ * 页面交互使用下面的 GridView，它会按视口裁剪并复用节点。
+ */
+export function renderGridSvg(opts: GridRenderOptions): string {
+  const { state } = opts;
   const seams = state.seams
     .map((s) => {
       const g = seamGeometry(state, s.id, opts.preview);
-      if (!g) return '';
-      const active = opts.selectedSeamId === s.id;
-      return `
-      <g class="seam-marker ${active ? 'active' : ''}" data-seam-id="${s.id}">
-        <line x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}" class="seam-line"/>
-        <circle cx="${g.mx}" cy="${g.my}" r="12" class="seam-hit"/>
-        <circle cx="${g.mx}" cy="${g.my}" r="8.5" class="seam-dot"/>
-        <text x="${g.mx}" y="${g.my + 3.4}" text-anchor="middle" class="seam-no">${s.no}</text>
-        <title>接缝 J${s.no}：点击选中，可在右侧拆除</title>
-      </g>`;
+      return g ? renderSeam(s, g, opts.selectedSeamId === s.id) : '';
     })
     .join('');
-
-  const tiles = state.tiles.map((t) => renderTile(t, opts)).join('');
-  const empty = state.tiles.length === 0
-    ? `<text x="${SVG_W / 2}" y="${SVG_H / 2}" text-anchor="middle" class="empty-hint">方格图为空 —— 先在右侧登记砖号，或载入演示场景</text>`
-    : '';
+  const tiles = state.tiles
+    .map((t) => renderTile(t, opts, effective(t, opts.preview)))
+    .join('');
+  const empty = state.tiles.length === 0 ? EMPTY_HINT_MARKUP : '';
 
   return `
   <svg id="grid-svg" xmlns="http://www.w3.org/2000/svg"
        width="${SVG_W}" height="${SVG_H}" viewBox="0 0 ${SVG_W} ${SVG_H}"
        role="img" aria-label="花砖方格复原图">
     <rect x="0" y="0" width="${SVG_W}" height="${SVG_H}" class="svg-bg"/>
-    ${cells.join('')}
-    ${gridLines.join('')}
-    ${labels.join('')}
-    ${tiles}
-    ${seams}
+    <g class="cells-layer">${CELLS_MARKUP}</g>
+    <g class="grid-lines-layer">${GRID_LINES_MARKUP}</g>
+    <g class="labels-layer">${RULER_LABELS_MARKUP}</g>
+    <g class="tiles-layer">${tiles}</g>
+    <g class="seams-layer">${seams}</g>
     ${empty}
   </svg>`;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function parseSvgElement(markup: string, doc: Document): SVGElement {
+  const parsed = new DOMParser().parseFromString(
+    `<svg xmlns="${SVG_NS}">${markup}</svg>`,
+    'image/svg+xml',
+  );
+  const el = parsed.documentElement.firstElementChild as Element | null;
+  if (!el) throw new Error('SVG 片段解析失败');
+  return doc.importNode(el, true) as SVGElement;
+}
+
+/** 原地更新节点（保留元素身份，只同步属性与子树） */
+function patchSvgElement(target: Element, fresh: Element): void {
+  for (const attr of Array.from(target.attributes)) target.removeAttribute(attr.name);
+  for (const attr of Array.from(fresh.attributes)) target.setAttribute(attr.name, attr.value);
+  while (target.firstChild) target.removeChild(target.firstChild);
+  for (const child of Array.from(fresh.childNodes)) target.appendChild(child);
+}
+
+interface CachedNode {
+  el: SVGElement;
+  sig: string;
+}
+
+/**
+ * 视口裁剪 + 节点复用的 SVG 视图。
+ *
+ * - 只保留与“视口向外扩一格”有交集的砖 / 缝的 DOM 节点；
+ * - 前后两次都可见且外观签名未变的节点完全不动（沿用原节点）；
+ * - 砖被移出窗口时移除其节点，但选中 / 已选第一边等状态在调用方保存，
+ *   不依赖节点存在。
+ */
+export class GridView {
+  private readonly doc: Document;
+  private readonly host: HTMLElement;
+  private readonly svg: SVGSVGElement;
+  private readonly tilesLayer: SVGGElement;
+  private readonly seamsLayer: SVGGElement;
+  private readonly emptyHint: SVGTextElement;
+  private readonly tileNodes = new Map<string, CachedNode>();
+  private readonly seamNodes = new Map<string, CachedNode>();
+
+  constructor(host: HTMLElement) {
+    this.host = host;
+    this.doc = host.ownerDocument;
+    this.svg = parseSvgElement(renderGridSvg({
+      state: { tiles: [], seams: [], seq: { tile: 0, seam: 0 } },
+    }), this.doc) as unknown as SVGSVGElement;
+    this.tilesLayer = this.svg.querySelector('.tiles-layer') as SVGGElement;
+    this.seamsLayer = this.svg.querySelector('.seams-layer') as SVGGElement;
+    this.emptyHint = this.svg.querySelector('.empty-hint') as SVGTextElement;
+    host.replaceChildren(this.svg);
+  }
+
+  render(opts: GridRenderOptions, win: CellWindow | null): void {
+    const doc = this.doc;
+    const state = opts.state;
+
+    /* ---- 砖：按预览位姿判断是否进入绘制窗口 ---- */
+    const drawnTiles = new Set<string>();
+    for (const t of state.tiles) {
+      const p = effective(t, opts.preview);
+      if (!windowContains(win, p.x, p.y)) continue;
+      drawnTiles.add(t.id);
+      const sig = tileSignature(t, opts, p);
+      const cached = this.tileNodes.get(t.id);
+      if (cached && cached.sig === sig) continue; // 前后可见且外观未变：原节点不动
+      if (cached) {
+        patchSvgElement(cached.el, parseSvgElement(renderTile(t, opts, p), doc));
+        cached.sig = sig;
+      } else {
+        const el = parseSvgElement(renderTile(t, opts, p), doc);
+        this.tilesLayer.appendChild(el);
+        this.tileNodes.set(t.id, { el, sig });
+      }
+    }
+    for (const [id, cached] of this.tileNodes) {
+      if (!drawnTiles.has(id)) {
+        cached.el.remove();
+        this.tileNodes.delete(id);
+      }
+    }
+
+    /* ---- 缝：只要贴着的两块砖有一块在窗口内就画（接缝画在某块砖的边上） ---- */
+    const drawnSeams = new Set<string>();
+    for (const s of state.seams) {
+      if (!drawnTiles.has(s.a) && !drawnTiles.has(s.b)) continue;
+      const g = seamGeometry(state, s.id, opts.preview);
+      if (!g) continue;
+      drawnSeams.add(s.id);
+      const active = opts.selectedSeamId === s.id;
+      const sig = [s.id, s.no, g.x1, g.y1, g.x2, g.y2, g.mx, g.my, active ? 1 : 0].join('\u0001');
+      const cached = this.seamNodes.get(s.id);
+      if (cached && cached.sig === sig) continue;
+      if (cached) {
+        patchSvgElement(cached.el, parseSvgElement(renderSeam(s, g, active), doc));
+        cached.sig = sig;
+      } else {
+        const el = parseSvgElement(renderSeam(s, g, active), doc);
+        this.seamsLayer.appendChild(el);
+        this.seamNodes.set(s.id, { el, sig });
+      }
+    }
+    for (const [id, cached] of this.seamNodes) {
+      if (!drawnSeams.has(id)) {
+        cached.el.remove();
+        this.seamNodes.delete(id);
+      }
+    }
+
+    if (state.tiles.length === 0) this.emptyHint.removeAttribute('display');
+    else this.emptyHint.setAttribute('display', 'none');
+  }
+
+  /** 当前已挂到 DOM 的砖节点 / 缝节点数量（用于验收记录） */
+  mountedCounts(): { tiles: number; seams: number } {
+    return { tiles: this.tileNodes.size, seams: this.seamNodes.size };
+  }
+
+  destroy(): void {
+    this.tileNodes.clear();
+    this.seamNodes.clear();
+    this.host.replaceChildren();
+  }
 }
 
 /** 供 UI 文案使用：世界坐标中某砖某边当前朝向描述 */

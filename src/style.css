@@ -104,6 +104,11 @@ body {
 .lg-lock { background: #f59e0b; border: 1.5px solid #92400e; border-radius: 50%; }
 .lg-edge { background: rgba(37,99,235,.35); border: 1.5px solid #2563eb; }
 .lg-seam { background: #10b981; border: 2px solid #065f46; border-radius: 50%; width: 12px; height: 12px; }
+.render-stats {
+  font-variant-numeric: tabular-nums; color: #475569;
+  background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 999px;
+  padding: 2px 9px; font-size: 12px; white-space: nowrap;
+}
 .drag-tip { margin-left: auto; color: #8a6d3b; }
 
 /* ---------- 提示条 ---------- */

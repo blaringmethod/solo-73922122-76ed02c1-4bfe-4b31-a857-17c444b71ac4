@@ -12,13 +12,37 @@ import {
   getTile,
 } from '../domain/workbench';
 import { groupIdsOf } from '../domain/groups';
-import { buildDemoState, buildOverlapDemoState } from '../domain/demo';
+import { buildDenseDemoState, buildDemoState, buildOverlapDemoState } from '../domain/demo';
 import { clearSavedState, loadState, saveState } from '../domain/storage';
-import { groupColorMap, renderGridSvg, SVG_W, type PoseOverride } from './grid-view';
+import { GridView, groupColorMap, type PoseOverride } from './grid-view';
+import { SVG_W } from './layout';
+import { computeVisibleWindow, type CellWindow } from './viewport';
+
+export interface RenderStats {
+  mountedTiles: number;
+  mountedSeams: number;
+  fullTiles: number;
+  fullSeams: number;
+  window: CellWindow | null;
+  culling: boolean;
+}
 
 export interface AppHandle {
   getState(): WorkState;
+  /** 最近一次渲染的节点数 / 全图节点数，供验收比对 */
+  getRenderStats(): RenderStats;
+  /** 重新读取滚动容器尺寸与滚动位置并渲染（窗口尺寸变化后可手动调用） */
+  refreshViewport(): void;
   destroy(): void;
+}
+
+/** 对比模式：?cull=0 关闭视口裁剪，整图渲染（用于记录优化前后节点数） */
+function cullingEnabled(): boolean {
+  try {
+    return new URLSearchParams(window.location.search).get('cull') !== '0';
+  } catch {
+    return true;
+  }
 }
 
 type NoticeKind = 'ok' | 'error' | 'info';
@@ -47,6 +71,7 @@ const SHELL = `
     </div>
     <div class="top-actions">
       <button id="btn-demo" class="btn btn-primary" type="button">载入主演示</button>
+      <button id="btn-demo-dense" class="btn btn-primary" type="button">密排演示（360 砖）</button>
       <button id="btn-demo-conflict" class="btn btn-warn" type="button">叠格冲突演练</button>
       <button id="btn-clear" class="btn btn-ghost danger" type="button">清空全部</button>
     </div>
@@ -61,6 +86,7 @@ const SHELL = `
         <span><i class="lg lg-lock"></i>金锁标＝现场核实锁定</span>
         <span><i class="lg lg-edge"></i>砖边蓝条＝点击选为相贴边</span>
         <span><i class="lg lg-seam"></i>圆点 Jn＝接缝，点击后可在右侧拆除</span>
+        <span id="render-stats" class="render-stats" title="视口裁剪后实际挂载的砖 / 缝节点数；全图为优化前数量"></span>
         <span class="drag-tip">拖动砖体＝整组平移；方向键也可微调</span>
       </div>
     </section>
@@ -69,7 +95,7 @@ const SHELL = `
       <section class="card guide-card">
         <h2>演示步骤</h2>
         <ol>
-          <li>点「载入主演示」：已有 J1–J4 接缝与锁定砖 1、6。</li>
+          <li>点「载入主演示」：已有 J1–J4 接缝与锁定砖 1、6；点「密排演示」可看 360 砖的滚动裁剪。</li>
           <li>接缝：点两块砖上的蓝色边条，选择相贴的两条边；未锁定的后选组会自动整体落位。</li>
           <li>锁定：选中砖，在下方填入现场格位与朝向并锁定；再接缝时锁定砖不动。</li>
           <li>拆分：在「接缝记录」里点「拆缝」，砖原地不动，其余缝继续成组。</li>
@@ -108,6 +134,7 @@ const SHELL = `
 
 export function createApp(root: HTMLElement): AppHandle {
   root.innerHTML = SHELL;
+  const culling = cullingEnabled();
 
   let state: WorkState = loadState() ?? createInitialState();
   let selectedTileId: string | null = state.tiles[0]?.id ?? null;
@@ -123,6 +150,10 @@ export function createApp(root: HTMLElement): AppHandle {
   let clearTimer: ReturnType<typeof setTimeout> | undefined;
 
   const gridHost = root.querySelector('#grid-host') as HTMLElement;
+  const gridView = new GridView(gridHost);
+  let lastStats: RenderStats = {
+    mountedTiles: 0, mountedSeams: 0, fullTiles: 0, fullSeams: 0, window: null, culling,
+  };
   const noticeBox = root.querySelector('#notice') as HTMLElement;
   const inspectCard = root.querySelector('#inspect-card') as HTMLElement;
   const seamStatus = root.querySelector('#seam-status') as HTMLElement;
@@ -132,6 +163,7 @@ export function createApp(root: HTMLElement): AppHandle {
   const logList = root.querySelector('#log-list') as HTMLElement;
   const clearBtn = root.querySelector('#btn-clear') as HTMLButtonElement;
   const numberInput = root.querySelector('#tile-number-input') as HTMLInputElement;
+  const renderStatsEl = root.querySelector('#render-stats') as HTMLElement;
 
   /* ---------------- 渲染 ---------------- */
 
@@ -170,15 +202,83 @@ export function createApp(root: HTMLElement): AppHandle {
     });
   }
 
-  function renderGrid(preview?: Map<string, PoseOverride> | null, previewInvalid = false): void {
-    gridHost.innerHTML = renderGridSvg({
+  /** 读取滚动容器的实际视口；尺寸为 0（未布局 / jsdom）时退回整图绘制 */
+  function readMetrics(): { scrollLeft: number; scrollTop: number; viewWidth: number; viewHeight: number; scale: number } {
+    const svgEl = gridHost.querySelector('#grid-svg') as SVGSVGElement | null;
+    let scale = 1;
+    if (svgEl) {
+      const rect = svgEl.getBoundingClientRect();
+      if (rect.width > 0) scale = rect.width / SVG_W;
+    }
+    return {
+      scrollLeft: gridHost.scrollLeft || 0,
+      scrollTop: gridHost.scrollTop || 0,
+      viewWidth: gridHost.clientWidth || 0,
+      viewHeight: gridHost.clientHeight || 0,
+      scale,
+    };
+  }
+
+  function renderStats(win: CellWindow | null, mounted: { tiles: number; seams: number }): void {
+    lastStats = {
+      mountedTiles: mounted.tiles,
+      mountedSeams: mounted.seams,
+      fullTiles: state.tiles.length,
+      fullSeams: state.seams.length,
+      window: win,
+      culling,
+    };
+    if (!renderStatsEl) return;
+    if (!culling) {
+      renderStatsEl.textContent = `整图渲染：砖 ${mounted.tiles}/${state.tiles.length} · 缝 ${mounted.seams}/${state.seams.length}`;
+      return;
+    }
+    if (!win) {
+      renderStatsEl.textContent = `整图渲染（视口未测量）：砖 ${mounted.tiles}/${state.tiles.length} · 缝 ${mounted.seams}/${state.seams.length}`;
+      return;
+    }
+    const cols = Math.max(0, win.maxX - win.minX + 1);
+    const rows = Math.max(0, win.maxY - win.minY + 1);
+    renderStatsEl.textContent = `视口裁剪（列 ${win.minX}–${win.maxX} / 行 ${win.minY}–${win.maxY}，${cols}×${rows} 格）：`
+      + `砖 ${mounted.tiles}/${state.tiles.length} · 缝 ${mounted.seams}/${state.seams.length}`;
+  }
+
+  /** 组颜色只随 state 引用变化；拖动 / 滚动时复用，避免每次重算并查集 */
+  let colorMapState: WorkState | null = null;
+  let colorMapCache: Map<string, number> = new Map();
+  function currentColorMap(): Map<string, number> {
+    if (colorMapState !== state) {
+      colorMapState = state;
+      colorMapCache = groupColorMap(state);
+    }
+    return colorMapCache;
+  }
+
+  function renderGrid(preview?: Map<string, PoseOverride> | null, previewInvalid?: boolean): void {
+    const opts = {
       state,
       selectedTileId,
       selectedSeamId,
       pendingEdge,
-      preview: preview ?? dragPreview,
-      previewInvalid,
-      colorMap: groupColorMap(state),
+      preview: preview === undefined ? dragPreview : preview,
+      previewInvalid: previewInvalid === undefined ? dragInvalid : previewInvalid,
+      colorMap: currentColorMap(),
+    };
+    const win = culling ? computeVisibleWindow(readMetrics()) : null;
+    gridView.render(opts, win);
+    renderStats(win, gridView.mountedCounts());
+  }
+
+  /** 合并同一帧内的多次滚动 / 尺寸变化 */
+  let viewportFrame = 0;
+  function scheduleViewportRender(): void {
+    if (viewportFrame) return;
+    const raf = typeof requestAnimationFrame === 'function'
+      ? window.requestAnimationFrame.bind(window)
+      : (cb: FrameRequestCallback) => setTimeout(cb, 0) as unknown as number;
+    viewportFrame = raf(() => {
+      viewportFrame = 0;
+      renderGrid();
     });
   }
 
@@ -368,6 +468,7 @@ export function createApp(root: HTMLElement): AppHandle {
   }
   let drag: DragState | null = null;
   let dragPreview: Map<string, PoseOverride> | null = null;
+  let dragInvalid = false;
   let suppressClick = false;
 
   function pointerToCellDelta(clientX: number, clientY: number, startX: number, startY: number): { dx: number; dy: number } {
@@ -394,20 +495,23 @@ export function createApp(root: HTMLElement): AppHandle {
     drag.dy = dy;
     if (dx === 0 && dy === 0) {
       dragPreview = null;
+      dragInvalid = false;
       renderGrid();
       return;
     }
     const probe = moveGroup(state, drag.tileId, dx, dy);
     if (probe.ok) {
       dragPreview = new Map(probe.state.tiles.map((t) => [t.id, { x: t.x, y: t.y, o: t.o }]));
+      dragInvalid = false;
       renderGrid(dragPreview, false);
     } else {
-      // 非法落点：按刚性平移给出红色预览
+      // 非法落点：按刚性平移给出红色预览（仅界面草稿，不写入状态与存档）
       const ids = groupIdsOf(state, drag.tileId);
       dragPreview = new Map();
       for (const t of state.tiles) {
         if (ids.has(t.id)) dragPreview.set(t.id, { x: t.x + dx, y: t.y + dy, o: t.o });
       }
+      dragInvalid = true;
       renderGrid(dragPreview, true);
     }
   }
@@ -416,6 +520,7 @@ export function createApp(root: HTMLElement): AppHandle {
     if (!drag) return;
     drag = null;
     dragPreview = null;
+    dragInvalid = false;
     window.removeEventListener('pointermove', onPointerMove);
     renderGrid();
   }
@@ -427,9 +532,17 @@ export function createApp(root: HTMLElement): AppHandle {
     const d = drag;
     drag = null;
     dragPreview = null;
+    dragInvalid = false;
     if (d.moved) suppressClick = true;
     if (d.dx !== 0 || d.dy !== 0) {
-      commit(moveGroup(state, d.tileId, d.dx, d.dy));
+      const r = moveGroup(state, d.tileId, d.dx, d.dy);
+      if (r.ok) {
+        commit(r); // 合法落点：保存整组新位置（commit 内会 saveState 并重绘）
+      } else {
+        // 非法落点：提示原因并回到原图，存档保持原样
+        commit(r);
+        renderGrid();
+      }
     } else {
       renderGrid();
     }
@@ -573,8 +686,12 @@ export function createApp(root: HTMLElement): AppHandle {
 
   /* ---------------- 顶部按钮 ---------------- */
 
-  function loadDemo(kind: 'main' | 'conflict'): void {
-    state = kind === 'main' ? buildDemoState() : buildOverlapDemoState();
+  function loadDemo(kind: 'main' | 'conflict' | 'dense'): void {
+    state = kind === 'main'
+      ? buildDemoState()
+      : kind === 'dense'
+        ? buildDenseDemoState()
+        : buildOverlapDemoState();
     pendingEdge = null;
     selectedSeamId = null;
     selectedTileId = state.tiles[0]?.id ?? null;
@@ -582,7 +699,10 @@ export function createApp(root: HTMLElement): AppHandle {
     saveState(state);
     const text = kind === 'main'
       ? '主演示场景已载入：砖 1 与砖 6 为锁定砖，J1–J4 为已登记接缝。可直接试拆缝或继续接新缝。'
-      : '叠格冲突演练已载入：请依次点 砖1 的「下边」和 砖3 的「上边」，将看到“同组砖叠格”拦截，原图与记录不变。';
+      : kind === 'dense'
+        ? `密排演示已载入：${state.tiles.length} 块砖、${state.seams.length} 条接缝铺满方格图。`
+          + '可滚动查看视口裁剪效果（右下角显示实际挂载的节点数）。'
+        : '叠格冲突演练已载入：请依次点 砖1 的「下边」和 砖3 的「上边」，将看到“同组砖叠格”拦截，原图与记录不变。';
     notice = { kind: 'info', text };
     addLog('info', text);
     renderAll();
@@ -591,6 +711,7 @@ export function createApp(root: HTMLElement): AppHandle {
   function onTopClick(e: MouseEvent): void {
     const id = (e.target as HTMLElement).id;
     if (id === 'btn-demo') loadDemo('main');
+    else if (id === 'btn-demo-dense') loadDemo('dense');
     else if (id === 'btn-demo-conflict') loadDemo('conflict');
     else if (id === 'btn-clear') {
       if (!clearArmed) {
@@ -636,15 +757,31 @@ export function createApp(root: HTMLElement): AppHandle {
   inspectCard.addEventListener('submit', onLockSubmit);
   noticeBox.addEventListener('click', onTopClick);
   document.addEventListener('keydown', onKeyDown);
+  gridHost.addEventListener('scroll', scheduleViewportRender, { passive: true });
+  window.addEventListener('resize', scheduleViewportRender);
+  const resizeObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(scheduleViewportRender)
+    : null;
+  resizeObserver?.observe(gridHost);
 
   renderAll();
 
   return {
     getState: () => state,
+    getRenderStats: () => ({ ...lastStats }),
+    refreshViewport: () => renderGrid(),
     destroy() {
       document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointercancel', cancelDrag);
+      window.removeEventListener('resize', scheduleViewportRender);
+      gridHost.removeEventListener('scroll', scheduleViewportRender);
+      resizeObserver?.disconnect();
+      if (viewportFrame) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(viewportFrame);
+        else clearTimeout(viewportFrame);
+      }
+      gridView.destroy();
       if (noticeTimer) clearTimeout(noticeTimer);
       if (clearTimer) clearTimeout(clearTimer);
       root.innerHTML = '';
